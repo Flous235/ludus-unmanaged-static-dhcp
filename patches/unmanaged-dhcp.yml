@@ -1,0 +1,147 @@
+# BEGIN ludus-unmanaged-static-dhcp
+- name: Configure static DHCP reservation on router for unmanaged VMs
+  when:
+    - clone_vm is successful
+    - vm_id | default(-1) | int > 0
+    - unmanaged | default(false) | bool
+    - vlan is defined
+    - vlan is not none
+    - (ip_last_octet | default((item | default({}, true)).ip_last_octet | default('', true), true) | string | trim | length) > 0
+  block:
+    - name: Set target IP and router details for static DHCP reservation
+      ansible.builtin.set_fact:
+        unmanaged_ip_last_octet: "{{ ip_last_octet | default((item | default({}, true)).ip_last_octet | default('', true), true) | int }}"
+        unmanaged_router_host: "{{ (router | default({}, true)).vm_name | default(default_router_vm_name, true) }}"
+        unmanaged_dhcp_conf: "/etc/dnsmasq.d/99-ludus-static-{{ vm_name | regex_replace('[^A-Za-z0-9_-]', '_') }}.conf"
+
+    - name: Validate ip_last_octet is within usable subnet range
+      ansible.builtin.assert:
+        that:
+          - unmanaged_ip_last_octet | int >= 1
+          - unmanaged_ip_last_octet | int <= 253
+        fail_msg: "Invalid ip_last_octet ({{ unmanaged_ip_last_octet }}) for VM {{ vm_name }}. Expected a value between 1 and 253."
+
+    - name: Build target static IP address
+      ansible.builtin.set_fact:
+        unmanaged_target_ip: "10.{{ range_second_octet }}.{{ vlan | int }}.{{ unmanaged_ip_last_octet | int }}"
+
+    - name: Read VM network config from Proxmox API to get net0 MAC address
+      ansible.builtin.uri:
+        url: "https://{{ api_host if ':' in (api_host | string) else (api_host | string) + ':8006' }}/api2/json/nodes/{{ effective_target_node }}/qemu/{{ vm_id }}/config"
+        method: GET
+        headers:
+          Authorization: "PVEAPIToken={{ api_user }}!{{ proxmox_token_id }}={{ proxmox_token_secret }}"
+        validate_certs: false
+        return_content: true
+      register: proxmox_vm_config
+      changed_when: false
+      no_log: true
+      failed_when: false
+
+    - name: Verify Proxmox API response for VM config
+      ansible.builtin.assert:
+        that:
+          - proxmox_vm_config.status | default(0) | int == 200
+        fail_msg: "Proxmox API request failed for VM {{ vm_name }} (VMID {{ vm_id }}) on node {{ effective_target_node }} (HTTP {{ proxmox_vm_config.status | default('error') }})."
+
+    - name: Extract net0 MAC address in lowercase
+      ansible.builtin.set_fact:
+        unmanaged_vm_mac: "{{ (proxmox_vm_config.json.data.net0 | default('', true) | regex_search('[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}')) | default('', true) | lower }}"
+
+    - name: Ensure net0 MAC address was found
+      ansible.builtin.assert:
+        that:
+          - unmanaged_vm_mac | length > 0
+        fail_msg: "Could not extract a net0 MAC address for VM {{ vm_name }} (VMID {{ vm_id }}): {{ proxmox_vm_config.json.data.net0 | default('<empty>', true) }}"
+
+    - name: Write static dhcp-host entry on range router
+      delegate_to: "{{ unmanaged_router_host }}"
+      become: true
+      ansible.builtin.copy:
+        dest: "{{ unmanaged_dhcp_conf }}"
+        mode: "0644"
+        content: |
+          dhcp-host={{ unmanaged_vm_mac }},{{ unmanaged_target_ip }},12h
+      register: dhcp_reservation_file
+
+    - name: Validate and apply dnsmasq config when reservation changed
+      when: dhcp_reservation_file is changed
+      block:
+        - name: Test dnsmasq syntax on range router
+          delegate_to: "{{ unmanaged_router_host }}"
+          become: true
+          ansible.builtin.command:
+            cmd: dnsmasq --test
+          changed_when: false
+
+        - name: Clear conflicting leases and restart dnsmasq on range router
+          delegate_to: "{{ unmanaged_router_host }}"
+          become: true
+          ansible.builtin.shell: |
+            set -euo pipefail
+            LEASE_FILE="$(awk -F= '/^[[:space:]]*dhcp-leasefile=/{sub(/[[:space:]]*(#.*)?$/, "", $2); gsub(/^[[:space:]]+/, "", $2); print $2}' /etc/dnsmasq.conf /etc/dnsmasq.d/* 2>/dev/null | tail -n1 || true)"
+            LEASE_FILE="${LEASE_FILE:-/var/lib/misc/dnsmasq.leases}"
+            TMP_LEASE="$(mktemp)"
+            cleanup() {
+              rc=$?
+              rm -f "$TMP_LEASE"
+              systemctl start dnsmasq || true
+              exit "$rc"
+            }
+            trap cleanup EXIT
+            systemctl stop dnsmasq
+            if [ -f "$LEASE_FILE" ]; then
+              awk -v mac="$VM_MAC" -v ip="$VM_IP" 'tolower($2) != tolower(mac) && $3 != ip' "$LEASE_FILE" > "$TMP_LEASE"
+              cat "$TMP_LEASE" > "$LEASE_FILE"
+            fi
+            systemctl start dnsmasq
+            trap - EXIT
+            rm -f "$TMP_LEASE"
+          args:
+            executable: /bin/bash
+          environment:
+            VM_MAC: "{{ unmanaged_vm_mac }}"
+            VM_IP: "{{ unmanaged_target_ip }}"
+      rescue:
+        - name: Remove invalid dhcp-host file if applying failed
+          delegate_to: "{{ unmanaged_router_host }}"
+          become: true
+          ansible.builtin.file:
+            path: "{{ unmanaged_dhcp_conf }}"
+            state: absent
+        - name: Ensure dnsmasq is running after rollback
+          delegate_to: "{{ unmanaged_router_host }}"
+          become: true
+          ansible.builtin.service:
+            name: dnsmasq
+            state: started
+        - name: Fail deployment after cleanup
+          ansible.builtin.fail:
+            msg: "Failed to activate static DHCP reservation for {{ vm_name }} ({{ unmanaged_vm_mac }} -> {{ unmanaged_target_ip }}) on {{ unmanaged_router_host }}."
+
+    - name: Check if VM is already running after reservation update
+      when: dhcp_reservation_file is changed
+      community.general.proxmox_kvm:
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ proxmox_token_id }}"
+        api_token_secret: "{{ proxmox_token_secret }}"
+        api_host: "{{ api_host }}"
+        node: "{{ effective_target_node }}"
+        vmid: "{{ vm_id }}"
+        state: current
+      register: unmanaged_vm_status
+
+    - name: Stop running VM so it boots fresh with the new DHCP reservation
+      when:
+        - dhcp_reservation_file is changed
+        - "'running' in (unmanaged_vm_status.status | default('', true) | string)"
+      community.general.proxmox_kvm:
+        api_user: "{{ api_user }}"
+        api_token_id: "{{ proxmox_token_id }}"
+        api_token_secret: "{{ proxmox_token_secret }}"
+        api_host: "{{ api_host }}"
+        node: "{{ effective_target_node }}"
+        vmid: "{{ vm_id }}"
+        state: stopped
+        force: true
+# END ludus-unmanaged-static-dhcp
