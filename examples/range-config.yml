@@ -1,0 +1,32 @@
+# Example Ludus range configuration using static dnsmasq DHCP reservations
+# for unmanaged VMs (e.g., VulnHub OVAs without qemu-guest-agent).
+
+ludus:
+  - vm_name: "vulnhub-target"        # Must differ from the template name
+    hostname: "target"
+    template: Target-antisandbox     # "antisandbox" forces NIC model e1000
+    vlan: 10
+    ip_last_octet: 10                # Reserved as 10.<range_second_octet>.10.10
+    ram_gb: 4
+    cpus: 2
+    unmanaged: true
+    linux: true
+    force_ip: true                   # Optional: shows .10 in inventory / etc-hosts
+
+  # Optional second unmanaged VM (gets its own /etc/dnsmasq.d/ file):
+  # - vm_name: "vulnhub-target-2"
+  #   hostname: "target2"
+  #   template: Target2-antisandbox
+  #   vlan: 10
+  #   ip_last_octet: 20              # Reserved as 10.<range_second_octet>.10.20
+  #   ram_gb: 2
+  #   cpus: 2
+  #   unmanaged: true
+  #   linux: true
+  #   force_ip: true
+
+network:
+  inter_vlan_default: REJECT
+  wireguard_vlan_default: ACCEPT
+  always_blocked_networks:
+    - 192.168.1.0/24                 # Replace with your LAN subnet
